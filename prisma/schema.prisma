@@ -243,6 +243,7 @@ model usuarios {
   @@index([id_tipo_participante])
   @@index([apellido, nombre])
   accesos                 accesos[]
+  envio_constancia_general envios_constancias_general?
   actividad_ponentes      actividad_ponentes[]
   asistencia_actividades  asistencia_actividades[]
   depositos               depositos[]
@@ -304,4 +305,63 @@ model constancias_manuales {
 model folios_contador {
   id         Int      @id @default(autoincrement())
   creado_en  DateTime @default(now()) @db.DateTime(6)
+}
+
+enum EstadoEnvioConstancia {
+  PENDIENTE
+  PROCESANDO
+  ENVIADO
+  FALLIDO
+  INCIERTO
+}
+
+model cola_constancias_general {
+  id                  Int       @id
+  pausada             Boolean   @default(true)
+  intervalo_segundos  Int       @default(30)
+  limite_diario       Int       @default(400)
+  siguiente_envio     DateTime? @db.DateTime(6)
+  bloqueada_hasta      DateTime? @db.DateTime(6)
+  motivo_bloqueo      String?   @db.VarChar(500)
+  bloqueo_token       String?   @db.VarChar(36)
+  bloqueo_hasta       DateTime? @db.DateTime(6)
+  ultimo_latido       DateTime? @db.DateTime(6)
+}
+
+model envios_constancias_general {
+  id_envio          Int                   @id @default(autoincrement())
+  folio_registro    String                @unique @db.VarChar(15)
+  estado            EstadoEnvioConstancia @default(PENDIENTE)
+  destinatario      String                @db.VarChar(100)
+  intentos          Int                   @default(0)
+  solicitado_por    String                @db.VarChar(15)
+  fecha_cola        DateTime              @default(now()) @db.DateTime(6)
+  fecha_inicio      DateTime?             @db.DateTime(6)
+  fecha_fin         DateTime?             @db.DateTime(6)
+  ruta_pdf          String?               @db.VarChar(500)
+  mensaje_id        String?               @db.VarChar(255)
+  ultimo_error      String?               @db.VarChar(500)
+  bloqueo_token     String?               @db.VarChar(36)
+  usuarios          usuarios              @relation(fields: [folio_registro], references: [folio_registro], onDelete: Cascade, onUpdate: NoAction)
+  historial         intentos_constancias_general[]
+
+  @@index([estado, fecha_cola])
+}
+
+model intentos_constancias_general {
+  id_intento        Int                   @id @default(autoincrement())
+  id_envio          Int
+  numero            Int
+  estado            EstadoEnvioConstancia @default(PROCESANDO)
+  destinatario      String                @db.VarChar(100)
+  fecha_inicio      DateTime              @default(now()) @db.DateTime(6)
+  inicio_smtp       DateTime?             @db.DateTime(6)
+  fecha_fin         DateTime?             @db.DateTime(6)
+  mensaje_id        String?               @db.VarChar(255)
+  respuesta_smtp    String?               @db.VarChar(500)
+  error             String?               @db.VarChar(500)
+  envio             envios_constancias_general @relation(fields: [id_envio], references: [id_envio], onDelete: Cascade)
+
+  @@unique([id_envio, numero])
+  @@index([inicio_smtp])
 }

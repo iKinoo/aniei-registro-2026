@@ -1,12 +1,49 @@
+import { estaEnMantenimiento } from '@/shared/maintenance/estadoMantenimiento';
 import { getTiposActividadAction, obtenerPreciosAction, obtenerTiposParticipanteAction } from './actions';
 import PreciosClient from './PreciosClient';
 import DescargarBaseDatosClient from './DescargarBaseDatosClient';
+import ImportarBaseDatosClient from './ImportarBaseDatosClient';
 
 export const metadata = {
   title: 'Configuración - CPanel',
 };
 
 export default async function ConfiguracionPage() {
+  if (estaEnMantenimiento()) {
+    return (
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+        <div className="mb-2">
+          <h1 className="text-2xl font-bold text-white">Configuración</h1>
+          <p className="mt-1 text-sm text-slate-300">
+            La base de datos se encuentra en mantenimiento.
+          </p>
+        </div>
+
+        <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
+          <div className="px-6 py-5 border-b border-slate-200 bg-amber-50">
+            <h2 className="text-base font-semibold text-amber-900">Mantenimiento de base de datos</h2>
+            <p className="mt-1 text-sm text-amber-800">
+              La última importación no terminó correctamente o todavía está en curso. El resto del sistema permanece
+              bloqueado para no servir datos incompletos.
+            </p>
+          </div>
+          <div className="p-6 text-sm text-slate-600">
+            Reintenta la importación con un respaldo válido o restaura el archivo que descargaste antes de importar. Para
+            forzar la salida del mantenimiento, elimina <code>storage/.aniei-bd-mantenimiento.json</code> y reinicia el
+            servicio, solo si verificaste que la base quedó íntegra.
+          </div>
+        </div>
+
+        <DescargarBaseDatosClient deshabilitado />
+        <ImportarBaseDatosClient mantenimientoInicial />
+
+        <a href="/logout" className="inline-block text-sm font-semibold text-slate-300 underline underline-offset-4">
+          Cerrar sesión
+        </a>
+      </div>
+    );
+  }
+
   const [tiposResult, preciosResult, tiposParticipanteResult] = await Promise.all([
     getTiposActividadAction(),
     obtenerPreciosAction(),
@@ -82,6 +119,7 @@ export default async function ConfiguracionPage() {
       </div>
 
       <DescargarBaseDatosClient />
+      <ImportarBaseDatosClient />
     </div>
   );
 }

@@ -8,6 +8,8 @@
 
 ### Adecuación de límites — 30.09.2026
 
+El envío masivo de constancias generales usa casos de uso y puertos propios, una cola persistente con historial de intentos y políticas de espera/recuperación en dominio. La composición permanece en el contenedor y el procesamiento secuencial se inicia en el servidor Node.js. Ver [ENVIO_CONSTANCIAS_GENERAL.md](ENVIO_CONSTANCIAS_GENERAL.md) para estados, activación, límites SMTP y garantías de confirmación.
+
 Los catálogos compartidos se definen en `application/dtos/CatalogosDTO.ts` y los contratos binarios internos usan `Uint8Array`. Los controllers acceden a casos de uso con puertos resueltos desde `infrastructure/config/container.ts`; la composición de credenciales se separa en `config/credenciales.ts` para evitar ciclos con NextAuth. El manager transaccional entrega repositorios ligados a `Prisma.TransactionClient`; esos repositorios no abren transacciones anidadas. Perfil, grupos, detalles y reportes usan DTOs de consulta detrás de `IRegistroQueryService`.
 
 El seguimiento detallado de hallazgos, los cambios de comportamiento y la verificación están en [auditoria_arch_30.09.2026.md](../auditoria_arch_30.09.2026.md). Ejecutar `npm run check:architecture` y `npm run test:flows` para verificar límites y regresiones. Los fragmentos históricos de implementación de este documento no autorizan imports de infraestructura desde aplicación ni acceso Prisma desde presentación.

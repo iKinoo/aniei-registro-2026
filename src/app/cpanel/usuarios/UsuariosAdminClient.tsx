@@ -125,6 +125,12 @@ export function UsuariosAdminClient() {
 
           <div className="flex flex-wrap items-center gap-3">
             <Link
+              href="/cpanel/usuarios/envio-constancias-general"
+              className="inline-flex items-center rounded-lg bg-emerald-700 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-800"
+            >
+              Envío de constancias generales
+            </Link>
+            <Link
               href="/cpanel/usuarios/grupos"
               className="inline-flex items-center px-4 py-2 text-sm font-medium rounded-lg bg-indigo-600 text-white shadow-sm hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 transition-colors"
             >

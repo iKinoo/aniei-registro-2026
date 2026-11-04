@@ -1,13 +1,15 @@
 import Link from 'next/link';
 import { getAuthService, getAccesoRepository } from '@/infrastructure/config/container';
+import { estaEnMantenimiento } from '@/shared/maintenance/estadoMantenimiento';
 import LogoutForm from './LogoutForm';
 
 export default async function CpanelLayout({ children }: { children: React.ReactNode }) {
   const authService = getAuthService();
   const session = await authService.getCurrentSession();
+  const mantenimiento = estaEnMantenimiento();
 
   let acceso = null;
-  if (session) {
+  if (session && !mantenimiento) {
     const accesoRepo = getAccesoRepository();
     acceso = await accesoRepo.buscarPorFolioRegistro(session.folioRegistro);
   }

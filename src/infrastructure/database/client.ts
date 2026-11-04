@@ -37,3 +37,14 @@ export const prisma = new Proxy({} as PrismaClient, {
     return Reflect.get(getPrismaClient(), prop, receiver);
   },
 });
+
+export async function reiniciarClientePrisma(): Promise<void> {
+  const actual = globalForPrisma.prisma;
+  if (!actual) return;
+  globalForPrisma.prisma = undefined;
+  try {
+    await actual.$disconnect();
+  } catch {
+    /* la nueva conexión se crea de forma perezosa */
+  }
+}

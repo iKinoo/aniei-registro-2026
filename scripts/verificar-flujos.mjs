@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import ts from 'typescript';
 import { verificarArquitectura } from './check-architecture.mjs';
 
@@ -443,13 +443,18 @@ const {
   nombreRespaldoUtc,
 } = load('@/infrastructure/services/database/MysqlDumpExportacionBaseDatosService');
 
-const guardia = { requireAdmin: async () => ({ folioRegistro: 'ANI26-ADM' }) };
+const guardia = {
+  requireAdmin: async () => ({ folioRegistro: 'ANI26-ADM' }),
+  requireAdminSesion: async () => ({ folioRegistro: 'ANI26-ADM' }),
+};
 const reportes = [];
 let servicioExportacion = null;
+let servicioImportacion = null;
 cache.set(path.join(root, 'shared/auth/requireAdmin.ts'), { exports: guardia });
 cache.set(path.join(root, 'infrastructure/config/container.ts'), {
   exports: {
     getExportacionBaseDatosService: () => servicioExportacion,
+    getImportacionBaseDatosService: () => servicioImportacion,
     reportarErrorEnAccion: (contexto, error) => reportes.push({ contexto, error }),
   },
 });
@@ -703,6 +708,446 @@ await test('Un fallo durante la transmisión cierra el flujo, libera recursos y 
   assert.equal(reportes.length, 1);
   assert.match(reportes[0].contexto, /transmitir/);
   servicioExportacion = null;
+});
+
+// ── Importación de base de datos ────────────────────────────────────────────
+const { ImportarBaseDatos } = load('@/application/use-cases/ImportarBaseDatos');
+const { ImportacionBaseDatosError } = load('@/core/errors/ImportacionBaseDatosError');
+const {
+  MysqlImportacionBaseDatosService,
+  construirArgumentosMysql,
+  construirArgumentosConsulta,
+  consultaObjetos,
+  guionLimpieza,
+  parsearObjetos,
+} = load('@/infrastructure/services/database/MysqlImportacionBaseDatosService');
+const {
+  reservarOperacionBaseDatos,
+  liberarOperacionBaseDatos,
+  operacionBaseDatosActiva,
+} = load('@/infrastructure/database/OperacionBaseDatos');
+const mantenimiento = load('@/shared/maintenance/estadoMantenimiento');
+
+const dirImport = fs.mkdtempSync(path.join(os.tmpdir(), 'aniei-import-test-'));
+mantenimiento.desactivarMantenimiento();
+
+const CONEXION_IMPORT = { host: '127.0.0.1', port: 3306, usuario: 'usuario-prueba', password: 'p@ss"w%#x', base: 'aniei' };
+const SQL_VALIDO = [
+  '-- MySQL dump 10.13  Distrib 8.0.46, for Linux (x86_64)',
+  '-- Host: localhost    Database: aniei',
+  'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `aniei` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;',
+  'USE `aniei`;',
+  'DROP TABLE IF EXISTS `tabla_uno`;',
+  'CREATE TABLE `tabla_uno` (`id` int NOT NULL);',
+  'DROP TABLE IF EXISTS `tabla_dos`;',
+  'CREATE TABLE `tabla_dos` (`id` int NOT NULL);',
+  '-- Dump completed on 2026-10-29 12:00:00',
+  '',
+].join('\n');
+
+function scriptImport(nombre, cuerpo) {
+  const ruta = path.join(dirImport, nombre);
+  fs.writeFileSync(ruta, `#!/bin/sh\n${cuerpo}\n`, { mode: 0o755 });
+  return ruta;
+}
+
+const registroEscriturasImport = path.join(dirImport, 'escrituras.log');
+const BINARIO_IMPORT = scriptImport('mysql-falso.sh', String.raw`
+sql="$*"
+case "$sql" in
+  *information_schema.views*)
+    printf 'vista\tvista_prueba\n'
+    printf 'tabla\ttabla_uno\n'
+    printf 'tabla\ttabla_dos\n'
+    ;;
+  *_prisma_migrations*)
+    printf '1\n'
+    ;;
+  *"COUNT(*)"*)
+    printf '2\n'
+    ;;
+  *)
+    printf 'escritura\n' >> "${registroEscriturasImport}"
+    cat >/dev/null
+    ;;
+esac
+`);
+
+function servicioImportacionCon(binario, extra = {}) {
+  return new MysqlImportacionBaseDatosService(CONEXION_IMPORT, {
+    binario,
+    timeoutMs: 5000,
+    maxBytes: 1000000,
+    maxBytesDescomprimido: 10000000,
+    directorioTemporal: dirImport,
+    reiniciarConexion: async () => {},
+    ...extra,
+  });
+}
+
+function entradaImport(contenido, nombre = 'respaldo.sql', tamanoBytes = null) {
+  const bloques = Array.isArray(contenido) ? contenido : [contenido];
+  return {
+    nombreArchivo: nombre,
+    tamanoBytes,
+    contenido: (async function* () {
+      for (const bloque of bloques) {
+        yield typeof bloque === 'string' ? new Uint8Array(Buffer.from(bloque)) : new Uint8Array(bloque);
+      }
+    })(),
+  };
+}
+
+function temporalesImportActivos() {
+  return fs.readdirSync(dirImport).filter((nombre) => nombre.startsWith('aniei-bd-import-'));
+}
+
+await test('El caso de uso de importación delega en un doble del puerto', async () => {
+  const cancelacion = cancelacionDoble();
+  const dto = {
+    nombreArchivo: 'x.sql',
+    comprimido: false,
+    tamanoComprimido: 1,
+    tamanoDescomprimido: 1,
+    tablasRestauradas: 1,
+    duracionMs: 1,
+    advertencias: [],
+  };
+  let recibida = null;
+  const resultado = await new ImportarBaseDatos({
+    importar: async (entrada, control) => {
+      recibida = { entrada, control };
+      return dto;
+    },
+  }).ejecutar(entradaImport('a'), cancelacion.control);
+  assert.equal(resultado, dto);
+  assert.equal(recibida.control, cancelacion.control);
+  assert.equal(recibida.entrada.nombreArchivo, 'respaldo.sql');
+});
+
+await test('Los argumentos de mysql fuerzan la base, el modo binario y la base única', () => {
+  const argumentos = construirArgumentosMysql('/tmp/x/my.cnf', 'aniei');
+  assert.equal(argumentos[0], '--defaults-file=/tmp/x/my.cnf');
+  for (const opcion of ['--default-character-set=utf8mb4', '--binary-mode', '--one-database']) {
+    assert.ok(argumentos.includes(opcion), opcion);
+  }
+  assert.equal(argumentos.at(-1), 'aniei');
+  assert.ok(!argumentos.join(' ').includes('p@ss'));
+
+  const consulta = construirArgumentosConsulta('/tmp/x/my.cnf', 'aniei', 'SELECT 1');
+  for (const opcion of ['--batch', '--skip-column-names', '--execute']) {
+    assert.ok(consulta.includes(opcion), opcion);
+  }
+  assert.ok(consulta.includes('SELECT 1'));
+
+  const sql = consultaObjetos('aniei');
+  assert.match(sql, /information_schema\.views/);
+  assert.match(sql, /information_schema\.tables/);
+  assert.match(sql, /information_schema\.routines/);
+  assert.match(sql, /information_schema\.events/);
+});
+
+await test('El guion de limpieza elimina vistas, tablas, rutinas y eventos en orden', () => {
+  const objetos = [
+    { tipo: 'tabla', nombre: 't' },
+    { tipo: 'vista', nombre: 'v`1' },
+    { tipo: 'funcion', nombre: 'f' },
+    { tipo: 'procedimiento', nombre: 'p' },
+    { tipo: 'evento', nombre: 'e' },
+  ];
+  const guion = guionLimpieza(objetos);
+  assert.match(guion, /SET FOREIGN_KEY_CHECKS=0/);
+  assert.match(guion, /DROP VIEW IF EXISTS `v``1`/);
+  assert.ok(guion.indexOf('DROP VIEW') < guion.indexOf('DROP TABLE'));
+  assert.match(guion, /DROP TABLE IF EXISTS `t`/);
+  assert.match(guion, /DROP PROCEDURE IF EXISTS `p`/);
+  assert.match(guion, /DROP FUNCTION IF EXISTS `f`/);
+  assert.match(guion, /DROP EVENT IF EXISTS `e`/);
+  assert.deepEqual(parsearObjetos('vista\tv\ntabla\tt\n'), [
+    { tipo: 'vista', nombre: 'v' },
+    { tipo: 'tabla', nombre: 't' },
+  ]);
+});
+
+await test('El adaptador importa un .sql crudo, limpia, verifica y retira el mantenimiento', async () => {
+  fs.rmSync(registroEscriturasImport, { force: true });
+  const servicio = servicioImportacionCon(BINARIO_IMPORT);
+  const dto = await servicio.importar(entradaImport(SQL_VALIDO), cancelacionDoble().control);
+  assert.equal(dto.comprimido, false);
+  assert.equal(dto.tablasRestauradas, 2);
+  assert.equal(dto.tamanoDescomprimido, Buffer.byteLength(SQL_VALIDO));
+  assert.deepEqual(dto.advertencias, []);
+  assert.equal(mantenimiento.estaEnMantenimiento(), false);
+  assert.deepEqual(temporalesImportActivos(), []);
+  assert.equal(operacionBaseDatosActiva(), null);
+  const escrituras = fs.readFileSync(registroEscriturasImport, 'utf8').trim().split('\n');
+  assert.equal(escrituras.length, 2, 'limpieza e importación');
+});
+
+await test('El adaptador detecta y descomprime un .sql.gz', async () => {
+  const servicio = servicioImportacionCon(BINARIO_IMPORT);
+  const comprimido = gzipSync(Buffer.from(SQL_VALIDO));
+  const dto = await servicio.importar(entradaImport(comprimido, 'respaldo.sql.gz'), cancelacionDoble().control);
+  assert.equal(dto.comprimido, true);
+  assert.equal(dto.tamanoComprimido, comprimido.length);
+  assert.equal(dto.tamanoDescomprimido, Buffer.byteLength(SQL_VALIDO));
+  assert.deepEqual(temporalesImportActivos(), []);
+});
+
+await test('Un respaldo con CREATE DATABASE IF NOT EXISTS sin comentario de versión también se acepta', async () => {
+  const servicio = servicioImportacionCon(BINARIO_IMPORT);
+  const variante = SQL_VALIDO.replace(
+    'CREATE DATABASE /*!32312 IF NOT EXISTS*/ `aniei` /*!40100 DEFAULT CHARACTER SET utf8mb4 */;',
+    'CREATE DATABASE IF NOT EXISTS `aniei`;',
+  );
+  const dto = await servicio.importar(entradaImport(variante), cancelacionDoble().control);
+  assert.equal(dto.tablasRestauradas, 2);
+  assert.equal(mantenimiento.estaEnMantenimiento(), false);
+  assert.deepEqual(temporalesImportActivos(), []);
+});
+
+await test('Los archivos de otra base, incompletos o sin tablas se rechazan sin tocar la base', async () => {
+  fs.rmSync(registroEscriturasImport, { force: true });
+  const servicio = servicioImportacionCon(BINARIO_IMPORT);
+  const casos = [
+    SQL_VALIDO.replace('USE `aniei`;', 'USE `otra`;'),
+    SQL_VALIDO.replace('CREATE DATABASE /*!32312 IF NOT EXISTS*/ `aniei`', 'CREATE DATABASE `otra`'),
+    SQL_VALIDO.replace('CREATE DATABASE /*!32312 IF NOT EXISTS*/ `aniei`', 'CREATE DATABASE `aniei`'),
+    SQL_VALIDO.replace('-- Dump completed on 2026-10-29 12:00:00', ''),
+    SQL_VALIDO.replace(/CREATE TABLE[^;]+;/g, ''),
+    `${SQL_VALIDO}GRANT ALL PRIVILEGES ON *.* TO 'x'@'%';`,
+    gzipSync(Buffer.from(SQL_VALIDO)).subarray(0, 20),
+  ];
+  for (const sql of casos) {
+    await assert.rejects(
+      servicio.importar(entradaImport(sql), cancelacionDoble().control),
+      (error) => error instanceof ImportacionBaseDatosError && error.motivo === 'FORMATO_INVALIDO',
+    );
+  }
+  assert.equal(fs.existsSync(registroEscriturasImport), false);
+  assert.equal(mantenimiento.estaEnMantenimiento(), false);
+  assert.deepEqual(temporalesImportActivos(), []);
+  assert.equal(operacionBaseDatosActiva(), null);
+});
+
+await test('El límite de tamaño se aplica antes y durante la recepción', async () => {
+  const servicio = servicioImportacionCon(BINARIO_IMPORT, { maxBytes: 50 });
+  await assert.rejects(
+    servicio.importar(entradaImport(SQL_VALIDO), cancelacionDoble().control),
+    (error) => error instanceof ImportacionBaseDatosError && error.motivo === 'TAMANO_EXCEDIDO',
+  );
+  const declarado = servicioImportacionCon(BINARIO_IMPORT, { maxBytes: 10 });
+  await assert.rejects(
+    declarado.importar(entradaImport(SQL_VALIDO, 'x.sql', 999), cancelacionDoble().control),
+    (error) => error instanceof ImportacionBaseDatosError && error.motivo === 'TAMANO_EXCEDIDO',
+  );
+  assert.deepEqual(temporalesImportActivos(), []);
+  assert.equal(operacionBaseDatosActiva(), null);
+});
+
+await test('La importación y la exportación comparten un único bloqueo', async () => {
+  assert.equal(reservarOperacionBaseDatos('exportacion'), true);
+  assert.equal(reservarOperacionBaseDatos('importacion'), false);
+  liberarOperacionBaseDatos('exportacion');
+  assert.equal(operacionBaseDatosActiva(), null);
+});
+
+await test('Una segunda importación simultánea se rechaza y la primera termina', async () => {
+  const lento = scriptImport('mysql-lento.sh', String.raw`
+sql="$*"
+case "$sql" in
+  *information_schema.views*)
+    printf 'tabla\ttabla_uno\n'
+    printf 'tabla\ttabla_dos\n'
+    ;;
+  *_prisma_migrations*)
+    printf '1\n'
+    ;;
+  *"COUNT(*)"*)
+    printf '2\n'
+    ;;
+  *)
+    sleep 0.3
+    cat >/dev/null
+    ;;
+esac
+`);
+  const servicio = servicioImportacionCon(lento);
+  const primera = servicio.importar(entradaImport(SQL_VALIDO), cancelacionDoble().control);
+  await assert.rejects(
+    servicio.importar(entradaImport(SQL_VALIDO), cancelacionDoble().control),
+    (error) => error instanceof ImportacionBaseDatosError && error.motivo === 'CONCURRENCIA',
+  );
+  await primera;
+  assert.equal(operacionBaseDatosActiva(), null);
+  assert.deepEqual(temporalesImportActivos(), []);
+});
+
+await test('Un fallo después de activar el mantenimiento lo deja activo y libera el bloqueo', async () => {
+  const falla = scriptImport('mysql-falla.sh', String.raw`
+case "$*" in
+  *--execute*)
+    printf 'tabla\ttabla_uno\n'
+    ;;
+  *)
+    cat >/dev/null
+    exit 3
+    ;;
+esac
+`);
+  const servicio = servicioImportacionCon(falla);
+  await assert.rejects(
+    servicio.importar(entradaImport(SQL_VALIDO), cancelacionDoble().control),
+    (error) => error instanceof ImportacionBaseDatosError && error.motivo === 'IMPORTACION_FALLIDA',
+  );
+  assert.equal(mantenimiento.estaEnMantenimiento(), true);
+  assert.equal(operacionBaseDatosActiva(), null);
+  assert.deepEqual(temporalesImportActivos(), []);
+  mantenimiento.desactivarMantenimiento();
+});
+
+const { POST: POSTImportar } = load('@/app/api/admin/base-datos/importar/route');
+
+function solicitudImportar({
+  origin = 'http://localhost:3000',
+  conOrigen = true,
+  cuerpo = null,
+  tipo = 'application/sql',
+  nombre = 'respaldo.sql',
+  longitud = null,
+  sinCuerpo = false,
+} = {}) {
+  const headers = new Headers();
+  if (conOrigen) headers.set('origin', origin);
+  if (tipo) headers.set('content-type', tipo);
+  if (nombre) headers.set('x-nombre-archivo', encodeURIComponent(nombre));
+  if (longitud !== null) headers.set('content-length', String(longitud));
+  const bytes = cuerpo === null ? new Uint8Array() : cuerpo;
+  return {
+    method: 'POST',
+    headers,
+    signal: new AbortController().signal,
+    body: sinCuerpo ? null : new ReadableStream({
+      start(controlador) {
+        if (bytes.byteLength > 0) controlador.enqueue(bytes);
+        controlador.close();
+      },
+    }),
+    nextUrl: new URL('http://localhost:3000/api/admin/base-datos/importar'),
+  };
+}
+
+await test('La ruta de importación exige ADMIN, origen propio y cuerpo binario', async () => {
+  reportes.length = 0;
+  let llamadas = 0;
+  servicioImportacion = { importar: async () => { llamadas++; throw new ImportacionBaseDatosError('IMPORTACION_FALLIDA'); } };
+
+  guardia.requireAdmin = async () => { throw new Error('UNAUTHORIZED'); };
+  let respuesta = await POSTImportar(solicitudImportar());
+  assert.equal(respuesta.status, 401);
+  guardia.requireAdmin = async () => { throw new Error('FORBIDDEN'); };
+  respuesta = await POSTImportar(solicitudImportar());
+  assert.equal(respuesta.status, 403);
+
+  guardia.requireAdmin = async () => ({ folioRegistro: 'ANI26-ADM' });
+  respuesta = await POSTImportar(solicitudImportar({ origin: 'https://evil.example' }));
+  assert.equal(respuesta.status, 403);
+  respuesta = await POSTImportar(solicitudImportar({ conOrigen: false }));
+  assert.equal(respuesta.status, 403);
+  respuesta = await POSTImportar(solicitudImportar({ tipo: 'multipart/form-data; boundary=x' }));
+  assert.equal(respuesta.status, 415);
+  respuesta = await POSTImportar(solicitudImportar({ sinCuerpo: true }));
+  assert.equal(respuesta.status, 400);
+
+  assert.equal(llamadas, 0);
+  assert.deepEqual(reportes, []);
+  servicioImportacion = null;
+});
+
+await test('La ruta de importación entrega el resumen y consume el cuerpo enviado', async () => {
+  guardia.requireAdmin = async () => ({ folioRegistro: 'ANI26-ADM' });
+  let recibido = 0;
+  servicioImportacion = {
+    importar: async (entrada) => {
+      for await (const bloque of entrada.contenido) recibido += bloque.byteLength;
+      return {
+        nombreArchivo: entrada.nombreArchivo,
+        comprimido: false,
+        tamanoComprimido: recibido,
+        tamanoDescomprimido: recibido,
+        tablasRestauradas: 23,
+        duracionMs: 12,
+        advertencias: [],
+      };
+    },
+  };
+  const respuesta = await POSTImportar(solicitudImportar({ cuerpo: new Uint8Array([1, 2, 3]), longitud: 3 }));
+  assert.equal(respuesta.status, 200);
+  const cuerpo = await respuesta.json();
+  assert.equal(cuerpo.success, true);
+  assert.equal(cuerpo.data.tablasRestauradas, 23);
+  assert.equal(cuerpo.mantenimiento, false);
+  assert.equal(recibido, 3);
+  servicioImportacion = null;
+});
+
+await test('Los errores de importación se traducen a códigos HTTP en español', async () => {
+  guardia.requireAdmin = async () => ({ folioRegistro: 'ANI26-ADM' });
+  const casos = [
+    ['CONCURRENCIA', 409],
+    ['SIN_CONFIGURAR', 503],
+    ['BINARIO_NO_DISPONIBLE', 503],
+    ['FORMATO_INVALIDO', 400],
+    ['TAMANO_EXCEDIDO', 413],
+    ['TIMEOUT', 504],
+    ['CANCELADO', 408],
+    ['IMPORTACION_FALLIDA', 500],
+    ['VERIFICACION_FALLIDA', 500],
+  ];
+  const esperados = ['CONCURRENCIA', 'CANCELADO', 'FORMATO_INVALIDO', 'TAMANO_EXCEDIDO'];
+  for (const [motivo, esperado] of casos) {
+    reportes.length = 0;
+    servicioImportacion = { importar: async () => { throw new ImportacionBaseDatosError(motivo); } };
+    const respuesta = await POSTImportar(solicitudImportar());
+    assert.equal(respuesta.status, esperado, motivo);
+    const cuerpo = await respuesta.json();
+    assert.ok(cuerpo.error.length > 0, motivo);
+    if (esperados.includes(motivo)) assert.deepEqual(reportes, [], motivo);
+    else assert.equal(reportes.length, 1, motivo);
+  }
+  servicioImportacion = null;
+});
+
+await test('Con mantenimiento activo la ruta permite reintentar usando solo la sesión', async () => {
+  mantenimiento.activarMantenimiento();
+  guardia.requireAdmin = async () => { throw new Error('La tabla accesos no existe'); };
+  guardia.requireAdminSesion = async () => ({ folioRegistro: 'ANI26-ADM' });
+  servicioImportacion = {
+    importar: async () => ({
+      nombreArchivo: 'respaldo.sql',
+      comprimido: false,
+      tamanoComprimido: 1,
+      tamanoDescomprimido: 1,
+      tablasRestauradas: 1,
+      duracionMs: 1,
+      advertencias: [],
+    }),
+  };
+  const respuesta = await POSTImportar(solicitudImportar({ cuerpo: new Uint8Array([1]) }));
+  assert.equal(respuesta.status, 200);
+  const cuerpo = await respuesta.json();
+  assert.equal(cuerpo.mantenimiento, true);
+
+  mantenimiento.desactivarMantenimiento();
+  reportes.length = 0;
+  guardia.requireAdminSesion = async () => ({ folioRegistro: 'ANI26-ADM' });
+  const sinMantenimiento = await POSTImportar(solicitudImportar());
+  assert.equal(sinMantenimiento.status, 500);
+  assert.equal(reportes.length, 1);
+
+  guardia.requireAdmin = async () => ({ folioRegistro: 'ANI26-ADM' });
+  servicioImportacion = null;
+  mantenimiento.desactivarMantenimiento();
 });
 
 await test('El perfil identifica miembros de grupo sin exigirles pago', async () => {
@@ -1176,3 +1621,5 @@ await test('La búsqueda administrativa de usuarios también encuentra por folio
 });
 
 fs.rmSync(dirExport, { recursive: true, force: true });
+
+await (await import('./verificar-cola-constancias.mjs')).verificarColaConstancias(load);

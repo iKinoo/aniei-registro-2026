@@ -16,7 +16,7 @@ function nombreDesdeDisposicion(disposicion: string | null): string {
   return nombre && nombre.length > 0 ? nombre : 'aniei-bd.sql.gz';
 }
 
-export default function DescargarBaseDatosClient() {
+export default function DescargarBaseDatosClient({ deshabilitado = false }: { deshabilitado?: boolean }) {
   const [estado, setEstado] = useState<Estado>('inactivo');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [exitoMsg, setExitoMsg] = useState<string | null>(null);
@@ -32,7 +32,7 @@ export default function DescargarBaseDatosClient() {
   }, []);
 
   async function manejarDescarga() {
-    if (controlRef.current) return;
+    if (controlRef.current || deshabilitado) return;
     setErrorMsg(null);
     setExitoMsg(null);
     setEstado('generando');
@@ -97,6 +97,12 @@ export default function DescargarBaseDatosClient() {
       </div>
 
       <div className="p-6 space-y-4">
+        {deshabilitado && (
+          <div role="status" className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-2.5 text-sm text-amber-800">
+            La descarga no está disponible mientras la base de datos está en mantenimiento.
+          </div>
+        )}
+
         {exitoMsg && (
           <div role="status" className="rounded-lg bg-emerald-50 border border-emerald-200 px-4 py-2.5 text-sm text-emerald-700 flex items-center gap-2">
             <svg className="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -118,7 +124,7 @@ export default function DescargarBaseDatosClient() {
         <button
           type="button"
           onClick={manejarDescarga}
-          disabled={ocupado}
+          disabled={ocupado || deshabilitado}
           aria-busy={ocupado}
           className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition-all active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
         >

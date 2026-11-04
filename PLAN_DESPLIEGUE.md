@@ -412,6 +412,61 @@ Requisitos y límites operativos:
 
 El endpoint `POST /api/admin/base-datos/exportar` exige sesión ADMIN y origen coincidente con `NEXT_PUBLIC_APP_URL`; los accesos indebidos no generan dumps.
 
+### 12.2 Botón «Importar base de datos» (`/cpanel/configuracion`)
+
+Reemplaza **toda** la base de `DATABASE_URL` con un respaldo `.sql` o `.sql.gz`. La operación es destructiva e irreversible: elimina usuarios, contraseñas, registros, precios, actividades y folios actuales. El administrador debe descargar un respaldo antes.
+
+Flujo:
+
+1. El archivo se sube como cuerpo binario a `POST /api/admin/base-datos/importar` (no multipart). Se acepta `.sql` y `.sql.gz`; el formato real se detecta por los bytes iniciales, no por la extensión.
+2. Antes de tocar la base se valida el archivo: gzip íntegro, cabecera de `mysqldump`, base de datos coincidente con `DATABASE_URL`, al menos una tabla y cierre `-- Dump completed`. Un archivo inválido no modifica nada.
+3. Se activa el **modo mantenimiento** (archivo `storage/.aniei-bd-mantenimiento.json`). El resto del sitio responde `503`; solo quedan accesibles `/login`, `/logout`, `/api/auth`, la propia pantalla de Configuración (GET) y el endpoint de importación.
+4. Se eliminan vistas, tablas, rutinas y eventos de la base actual con `FOREIGN_KEY_CHECKS=0`.
+5. Se ejecuta `mysql --defaults-file=… --default-character-set=utf8mb4 --binary-mode --one-database aniei` con el SQL por `stdin`. **No** se usa `--force`: el primer error SQL detiene la importación.
+6. Se verifica que existan tablas y `_prisma_migrations`; se reinicia el pool de Prisma y se retira el mantenimiento.
+
+Requisitos y límites:
+
+- **Binario:** instalar el cliente oficial `mysql` (viene con `mysql-client` / `mysql-community-client`). Verificar con `sudo -u aniei mysql --version`. `@prisma/adapter-mariadb` no garantiza el binario.
+- **Permisos:** la cuenta `aniei` necesita `DROP`, `CREATE`, `ALTER`, `INDEX`, `INSERT` y `DELETE` sobre `aniei.*` (`GRANT ALL PRIVILEGES ON aniei.*` ya los cubre). Si el respaldo incluye rutinas o triggers con `DEFINER`, la cuenta debe poder recrearlos; los respaldos de esta aplicación no los incluyen.
+- **Variables** (`.env.local`, valores por defecto):
+  ```bash
+  MYSQL_PATH="mysql"
+  DB_IMPORT_TIMEOUT_SECONDS="1800"          # límite de la fase que modifica la base (limpieza + importación + verificación)
+  DB_IMPORT_MAX_BYTES="1073741824"           # 1 GiB del archivo recibido
+  DB_IMPORT_MAX_DESCOMPRIMIDO_BYTES="4294967296"  # 4 GiB del SQL expandido
+  ```
+- **nginx:** el bloque general tiene `client_max_body_size 20m` y `proxy_read_timeout 120s`, insuficientes. Añadir antes de `location /`:
+  ```nginx
+  location = /api/admin/base-datos/importar {
+    client_max_body_size 1100m;
+    proxy_request_buffering off;
+    proxy_read_timeout 2400s;
+    proxy_send_timeout 2400s;
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+  }
+  ```
+  `proxy_request_buffering off` evita que nginx guarde 1 GiB en disco antes de reenviar. La ruta está excluida del matcher de `src/proxy.ts` para que Next.js no bufferice el cuerpo (límite de 12 MB).
+- **Concurrencia:** una sola operación de base de datos por proceso (exportación o importación). Si hay más de una instancia, coordinar antes de habilitar el botón en todas.
+- **Espacio temporal:** el usuario del servicio necesita espacio en `TMPDIR` para el archivo recibido y el SQL expandido (hasta el doble del tamaño comprimido). Los temporales se eliminan al terminar y los abandonados tras 6 h.
+- **Alcance:** solo base de datos. Los comprobantes y constancias de `./storage/` no se importan; si el respaldo viene de otro servidor, esas rutas quedarán sin archivo.
+- **Migraciones:** el import no ejecuta Prisma. Si el respaldo es de otra versión, después hay que correr `npx prisma migrate deploy` y reiniciar el servicio.
+- **Sesión:** el respaldo reemplaza la tabla `accesos`. Al terminar, el panel pide cerrar sesión y volver a entrar con un acceso ADMIN del archivo importado.
+
+Fallo a mitad de la importación:
+
+- El modo mantenimiento **permanece activo** para no servir una base parcial. Configuración sigue accesible al ADMIN para reintentar.
+- Se puede reintentar con otro archivo o restaurar por SSH el respaldo descargado antes. La marca es persistente (`storage/.aniei-bd-mantenimiento.json`), así que sobrevive a reinicios del servicio.
+- Para forzar la salida del mantenimiento sin importar, elimina ese archivo y reinicia el servicio. Hazlo solo si verificaste que la base quedó íntegra.
+- No hay snapshot automático; la recuperación depende del respaldo manual.
+
+El endpoint exige sesión ADMIN, origen coincidente con `NEXT_PUBLIC_APP_URL` y `POST`. Durante el mantenimiento, si la tabla `accesos` ya no existe, la autorización se valida con el JWT firmado (rol ADMIN) para permitir la recuperación.
+
 ---
 
 ## 13. Actualizar a una versión nueva

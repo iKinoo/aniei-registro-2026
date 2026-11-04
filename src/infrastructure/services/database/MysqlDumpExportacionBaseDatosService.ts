@@ -7,14 +7,11 @@ import { createGzip } from 'node:zlib';
 import type { ExportacionBaseDatosDTO } from '@/application/dtos/ExportacionBaseDatosDTO';
 import type { CancelacionExportacion, IExportacionBaseDatosService } from '@/application/ports/IExportacionBaseDatosService';
 import { ExportacionBaseDatosError, type MotivoExportacionBaseDatos } from '@/core/errors/ExportacionBaseDatosError';
+import { liberarOperacionBaseDatos, reservarOperacionBaseDatos } from '@/infrastructure/database/OperacionBaseDatos';
+import { contenidoArchivoOpciones, identificadorBaseValido, type ConexionMysql } from './MysqlConexion';
 
-export interface ConexionMysql {
-  host: string;
-  port: number;
-  usuario: string;
-  password: string;
-  base: string;
-}
+export { contenidoArchivoOpciones, escaparValorArchivoOpciones, parsearConexionMysql } from './MysqlConexion';
+export type { ConexionMysql } from './MysqlConexion';
 
 export interface OpcionesExportacionMysql {
   binario: string;
@@ -32,50 +29,12 @@ interface SesionExportacion {
   martillo: ReturnType<typeof setTimeout> | null;
 }
 
-const IDENTIFICADOR_BASE = /^[A-Za-z0-9_$]+$/;
 const PREFIJO_TEMPORAL = 'aniei-bd-export-';
 const EDAD_MAXIMA_TEMPORAL_MS = 6 * 60 * 60 * 1000;
 const BLOQUE_LECTURA = 256 * 1024;
 const DIAGNOSTICO_MAX = 2048;
 const ESTANCAMIENTO_POR_DEFECTO_MS = 60_000;
 const GRACIA_KILL_MS = 5_000;
-
-export function parsearConexionMysql(valor: string): ConexionMysql {
-  const url = new URL(valor);
-  if (url.protocol !== 'mysql:') throw new Error('El protocolo de DATABASE_URL debe ser mysql:');
-  const host = url.hostname;
-  const base = decodeURIComponent(url.pathname.replace(/^\//, ''));
-  if (!host || !url.username || !base) throw new Error('DATABASE_URL debe incluir host, usuario y base');
-  if (!IDENTIFICADOR_BASE.test(base)) throw new Error('El nombre de base en DATABASE_URL no es válido');
-  return {
-    host,
-    port: url.port ? Number(url.port) : 3306,
-    usuario: decodeURIComponent(url.username),
-    password: decodeURIComponent(url.password),
-    base,
-  };
-}
-
-export function escaparValorArchivoOpciones(valor: string): string {
-  return valor
-    .replace(/\\/g, '\\\\')
-    .replace(/"/g, '\\"')
-    .replace(/\n/g, '\\n')
-    .replace(/\r/g, '\\r')
-    .replace(/\t/g, '\\t')
-    .replace(/%/g, '\\%');
-}
-
-export function contenidoArchivoOpciones(conexion: ConexionMysql): string {
-  return [
-    '[client]',
-    `host="${escaparValorArchivoOpciones(conexion.host)}"`,
-    `port=${conexion.port}`,
-    `user="${escaparValorArchivoOpciones(conexion.usuario)}"`,
-    `password="${escaparValorArchivoOpciones(conexion.password)}"`,
-    '',
-  ].join('\n');
-}
 
 export function construirArgumentosMysqldump(archivoOpciones: string, base: string): string[] {
   return [
@@ -123,6 +82,7 @@ export class MysqlDumpExportacionBaseDatosService implements IExportacionBaseDat
     if (!this.conexion) throw new ExportacionBaseDatosError('SIN_CONFIGURAR');
     if (cancelacion.estaCancelada()) throw new ExportacionBaseDatosError('CANCELADO');
     if (this.sesionActiva) throw new ExportacionBaseDatosError('CONCURRENCIA');
+    if (!reservarOperacionBaseDatos('exportacion')) throw new ExportacionBaseDatosError('CONCURRENCIA');
 
     const sesion: SesionExportacion = { directorio: null, proceso: null, cerrada: false, cierre: null, martillo: null };
     this.sesionActiva = sesion;
@@ -149,7 +109,7 @@ export class MysqlDumpExportacionBaseDatosService implements IExportacionBaseDat
   private async generarRespaldo(sesion: SesionExportacion, cancelacion: CancelacionExportacion): Promise<string> {
     const conexion = this.conexion;
     if (!conexion) throw new ExportacionBaseDatosError('SIN_CONFIGURAR');
-    if (!IDENTIFICADOR_BASE.test(conexion.base)) throw new ExportacionBaseDatosError('SIN_CONFIGURAR', 'El nombre de base no es válido');
+    if (!identificadorBaseValido(conexion.base)) throw new ExportacionBaseDatosError('SIN_CONFIGURAR', 'El nombre de base no es válido');
 
     const directorio = await fs.promises.mkdtemp(path.join(this.directorioTemporal, PREFIJO_TEMPORAL));
     await fs.promises.chmod(directorio, 0o700);
@@ -298,6 +258,7 @@ export class MysqlDumpExportacionBaseDatosService implements IExportacionBaseDat
       await fs.promises.rm(directorio, { recursive: true, force: true }).catch(() => { /* mejor esfuerzo */ });
     }
     if (this.sesionActiva === sesion) this.sesionActiva = null;
+    liberarOperacionBaseDatos('exportacion');
   }
 
   private async limpiarTemporalesAbandonados(): Promise<void> {

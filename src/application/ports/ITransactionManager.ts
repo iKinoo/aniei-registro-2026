@@ -7,6 +7,7 @@ export interface ITransactionManager {
 }
 
 export interface TransactionContext {
+  colaConstanciasRepo: import('./IColaConstanciasRepository').IColaConstanciasRepository;
   ponentesRepo: import("./IPonentesRepository").IPonentesRepository;
   // Repos transaccionales — inyectados por la implementación
   usuarioRepo: import("./IUsuarioRepository").IUsuarioRepository;

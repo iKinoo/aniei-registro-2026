@@ -1,5 +1,8 @@
 import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
+import type SMTPTransport from 'nodemailer/lib/smtp-transport';
+import type { ICorreoConstanciaService } from '@/application/ports/ICorreoConstanciaService';
+import { EnvioCorreoError } from '@/core/errors/EnvioCorreoError';
 import { IEmailService, ConfirmacionData, ConfirmacionActividadesData, NotificacionPonenteData, CambioContrasenaData, ConfirmacionGrupoRapidoData, ListasAsistenciaData } from '@/application/ports/IEmailService';
 import { renderConfirmacionHTML } from './templates/confirmacion';
 import { renderConstanciaEmailHTML } from './templates/constancia';
@@ -7,8 +10,8 @@ import { renderConfirmacionActividadesHTML } from './templates/confirmacion-acti
 import { renderNotificacionPonenteHTML } from './templates/notificacion-ponente';
 import { renderCambioContrasenaHTML } from './templates/cambio-contrasena';
 
-export class NodemailerEmailService implements IEmailService {
-  private readonly transporter: Transporter;
+export class NodemailerEmailService implements IEmailService, ICorreoConstanciaService {
+  private readonly transporter: Transporter<SMTPTransport.SentMessageInfo>;
   private readonly from: string;
 
   constructor(user: string, pass: string, from: string) {
@@ -36,6 +39,41 @@ export class NodemailerEmailService implements IEmailService {
       subject: `Registro Confirmado — ANIEI 2026 (Folio: ${datos.folio})`,
       html,
     });
+  }
+
+  async enviarGeneral(destinatario: string, pdf: Uint8Array, folio: string): Promise<{ mensajeId: string; respuestaSmtp: string }> {
+    try {
+      const resultado = await this.transporter.sendMail({
+        from: this.from,
+        to: destinatario,
+        subject: `Constancia de Participación General — ANIEI 2026 (${folio})`,
+        text: `Adjuntamos su constancia de participación general en el Congreso ANIEI 2026, con folio ${folio}. Atentamente, el Comité Organizador ANIEI 2026.`,
+        attachments: [{ filename: `constancia-${folio}.pdf`, content: Buffer.from(pdf), contentType: 'application/pdf' }],
+      });
+      const normalizar = (valor: string | { address: string }) => (typeof valor === 'string' ? valor : valor.address).trim().toLowerCase();
+      if (resultado.rejected?.some(valor => normalizar(valor) === destinatario.toLowerCase())) {
+        throw new EnvioCorreoError('El servidor de correo rechazó al destinatario. Revise su dirección antes de reintentar.', 'RECHAZADO');
+      }
+      if (!resultado.messageId || !/^2\d\d\b/.test(resultado.response ?? '') || resultado.pending?.length ||
+          !resultado.accepted?.some(valor => normalizar(valor) === destinatario.toLowerCase())) {
+        throw new EnvioCorreoError('El servidor no confirmó la aceptación del correo. Revise antes de reintentar.', 'INCIERTO');
+      }
+      return { mensajeId: resultado.messageId, respuestaSmtp: resultado.response };
+    } catch (error) {
+      if (error instanceof EnvioCorreoError) throw error;
+      const datos = error && typeof error === 'object' ? error as { response?: string; responseCode?: number; code?: string } : {};
+      const respuesta = typeof datos.response === 'string' ? datos.response : '';
+      if (/5\.4\.5|daily.*limit|limit.*daily|quota exceeded/i.test(respuesta)) {
+        throw new EnvioCorreoError('Gmail rechazó el envío por límite diario. La cola esperará 24 horas.', 'LIMITE_DIARIO');
+      }
+      if (/4\.7\.|rate.*limit|too many|temporarily/i.test(respuesta) || datos.code === 'EAUTH') {
+        throw new EnvioCorreoError('El servicio de correo rechazó temporalmente el envío. La cola esperará al menos 10 minutos; revise la configuración.', 'LIMITE_TEMPORAL');
+      }
+      if ((typeof datos.responseCode === 'number' && datos.responseCode >= 400) || ['ECONNECTION', 'EDNS'].includes(datos.code ?? '')) {
+        throw new EnvioCorreoError('El servicio de correo no aceptó el envío. Revise la dirección y la conexión antes de reintentar.', 'RECHAZADO');
+      }
+      throw new EnvioCorreoError('Se perdió la confirmación del servidor. El correo podría haberse enviado; revise antes de reintentar.', 'INCIERTO');
+    }
   }
 
   async enviarConstancia(destinatario: string, pdfBuffer: Uint8Array, folio: string): Promise<void> {

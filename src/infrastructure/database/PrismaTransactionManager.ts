@@ -10,11 +10,13 @@ import { PrismaInscripcionActividadRepository } from '@/infrastructure/repositor
 import { PrismaActividadRepository } from '@/infrastructure/repositories/PrismaActividadRepository';
 import { PrismaFolioGenerator } from './PrismaFolioGenerator';
 import { mapPrismaError } from '@/infrastructure/errors/prismaErrorMapper';
+import { PrismaColaConstanciasRepository } from '@/infrastructure/repositories/PrismaColaConstanciasRepository';
 
 export class PrismaTransactionManager implements ITransactionManager {
   async run<T>(fn: (ctx: TransactionContext) => Promise<T>): Promise<T> {
     try {
       return await prisma.$transaction(async (tx) => fn({
+        colaConstanciasRepo: new PrismaColaConstanciasRepository(tx),
         ponentesRepo: new PrismaPonentesRepository(tx),
         usuarioRepo: new PrismaUsuarioRepository(tx, new PrismaFolioGenerator(tx)),
         depositoRepo: new PrismaDepositoRepository(tx),

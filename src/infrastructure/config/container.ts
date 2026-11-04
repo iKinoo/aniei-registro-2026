@@ -47,6 +47,9 @@ import type { ITransactionManager } from '@/application/ports/ITransactionManage
 import { IEmailService } from '@/application/ports/IEmailService';
 import { IPdfService } from '@/application/ports/IPdfService';
 import { IStorageService } from '@/application/ports/IStorageService';
+import type { IColaConstanciasRepository } from '@/application/ports/IColaConstanciasRepository';
+import type { ICorreoConstanciaService } from '@/application/ports/ICorreoConstanciaService';
+import { PrismaColaConstanciasRepository } from '@/infrastructure/repositories/PrismaColaConstanciasRepository';
 
 export function getUsuarioRepository(): IUsuarioRepository {
   return new PrismaUsuarioRepository(prisma, new PrismaFolioGenerator(prisma));
@@ -70,6 +73,8 @@ export { getAlertaErrorService, reportarErrorEnAccion } from './alertas';
 
 export { getExportacionBaseDatosService } from './exportacion';
 
+export { getImportacionBaseDatosService } from './importacion';
+
 export function getActividadRepository(): IActividadRepository {
   return new PrismaActividadRepository(prisma);
 }
@@ -82,7 +87,7 @@ export function getPonentesRepository(): IPonentesRepository {
   return new PrismaPonentesRepository(prisma);
 }
 
-export function getEmailService(): IEmailService {
+function crearServicioCorreo(): NodemailerEmailService {
   const user = process.env.GMAIL_USER;
   const pass = process.env.GMAIL_APP_PASSWORD;
   const from = process.env.EMAIL_FROM || user;
@@ -90,6 +95,18 @@ export function getEmailService(): IEmailService {
     throw new Error('GMAIL_USER, GMAIL_APP_PASSWORD y EMAIL_FROM deben estar configuradas');
   }
   return new NodemailerEmailService(user, pass, from);
+}
+
+export function getEmailService(): IEmailService {
+  return crearServicioCorreo();
+}
+
+export function getCorreoConstanciaService(): ICorreoConstanciaService {
+  return crearServicioCorreo();
+}
+
+export function getColaConstanciasRepository(): IColaConstanciasRepository {
+  return new PrismaColaConstanciasRepository(prisma);
 }
 
 export function getPdfService(): IPdfService {
